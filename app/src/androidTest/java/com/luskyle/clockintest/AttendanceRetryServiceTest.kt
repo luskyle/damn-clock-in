@@ -4,12 +4,16 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
 import android.app.AlertDialog
+import android.app.UiAutomation
 import android.os.Handler
 import android.os.SystemClock
 import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
 import android.view.View
 import android.view.ViewGroup
 import android.widget.TextView
+import android.widget.Button
+import android.widget.LinearLayout
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.*
@@ -70,18 +74,19 @@ class AttendanceRetryServiceTest {
                     .apply { isAccessible = true }.get(activity) as AlertDialog
                 @Suppress("DEPRECATION")
                 val installed = context.packageManager.getPackageInfo(context.packageName, 0)
-                val message = dialog.findViewById<TextView>(android.R.id.message)
-                assertEquals("版本：${installed.versionName}\n版本代码：${installed.longVersionCode}",
-                    message.text.toString())
+                val labels = nodes(dialog.window!!.decorView).filterIsInstance<TextView>()
+                assertTrue(labels.any { it.text.toString() == "v${installed.versionName}" })
+                assertTrue(labels.any { it.text.toString() == "版本代码 ${installed.longVersionCode}" })
+                assertTrue(labels.any { it.text.toString() == "检查更新" && it.isClickable })
                 assertTrue(dialog.isShowing)
-                dialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+                labels.single { it.text.toString() == "关闭" }.performClick()
                 assertEquals(original, Store(context).prefs.all)
             }
             instrumentation.waitForIdleSync()
             instrumentation.runOnMainSync {
                 val dialog = MainActivity::class.java.getDeclaredField("versionPanel")
-                    .apply { isAccessible = true }.get(activity) as AlertDialog
-                assertFalse(dialog.isShowing)
+                    .apply { isAccessible = true }.get(activity)
+                assertNull(dialog)
             }
         } finally { instrumentation.runOnMainSync { activity.finish() } }
     }
@@ -137,6 +142,72 @@ class AttendanceRetryServiceTest {
             assertTrue(field(service, "running").getBoolean(service))
             assertEquals(index + 1, attempt.clicks)
         }
+    }
+
+    @Test fun recordMethodLabelsAreNotButtonsButTwoClickableButtonsStillStop() = fixture { service ->
+        val inspect = NavigationService::class.java.getDeclaredMethod(
+            "inspectAttendance", List::class.java, Set::class.java).apply { isAccessible = true }
+        val page = setOf("考勤打卡", "打卡记录", "定位打卡")
+        val nodes = List(3) { index ->
+            AccessibilityNodeInfo.obtain().apply {
+                packageName = TestPolicy.targetPackage
+                text = "定位打卡"
+                isVisibleToUser = true
+                isEnabled = true
+                isClickable = index == 0
+            }
+        }
+        try {
+            field(service, "automatic").setBoolean(service, false)
+            field(service, "attempt").set(service, AttendanceAttempt(AttendanceMode.LOCATION, true))
+            inspect.invoke(service, nodes, page)
+            assertFalse(field(service, "running").getBoolean(service))
+            assertTrue(Store(context).history().lineSequence().first().contains("预检通过"))
+            nodes[1].isClickable = true
+            field(service, "running").setBoolean(service, true)
+            field(service, "attempt").set(service, AttendanceAttempt(AttendanceMode.LOCATION, true))
+            inspect.invoke(service, nodes, page)
+            assertFalse(field(service, "running").getBoolean(service))
+            assertTrue(Store(context).history().lineSequence().first().contains("不唯一"))
+        } finally { nodes.forEach { it.recycle() } }
+    }
+
+    @Test fun splitRecordNormalizationStaysWithinNonInteractiveSiblingRows() {
+        check(InstrumentationRegistry.getArguments().getString("barkTestDevice") == "true")
+        check(NavigationService.instance == null && !WakeSession.active())
+        val automation = instrumentation.getUiAutomation(UiAutomation.FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES)
+        val activity = instrumentation.startActivitySync(
+            Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        try {
+            instrumentation.runOnMainSync {
+                val page = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+                fun row(time: String, method: String? = null, interactive: Boolean = false) {
+                    page.addView(LinearLayout(activity).apply {
+                        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+                        addView(TextView(activity).apply { text = time })
+                        if (method != null) {
+                            addView((if (interactive) Button(activity) else TextView(activity)).apply {
+                                text = method
+                            })
+                        }
+                    })
+                }
+                row("2026-11-30 17:39:01", "定位打卡")
+                row("2026-11-30 17:39:02", "蓝牙打卡")
+                row("2026-11-30 17:39:03", "定位打卡", interactive = true)
+                row("2026-11-30 17:39:04")
+                row("定位打卡")
+                activity.setContentView(page)
+            }
+            instrumentation.waitForIdleSync()
+            fun nodes(root: AccessibilityNodeInfo): List<AccessibilityNodeInfo> =
+                listOf(root) + (0 until root.childCount).mapNotNull(root::getChild).flatMap(::nodes)
+            val texts = NavigationService().attendanceTexts(nodes(requireNotNull(automation.rootInActiveWindow)))
+            assertTrue("2026-11-30 17:39:01定位打卡" in texts)
+            assertTrue("2026-11-30 17:39:02蓝牙打卡" in texts)
+            assertFalse("2026-11-30 17:39:03定位打卡" in texts)
+            assertFalse("2026-11-30 17:39:04定位打卡" in texts)
+        } finally { instrumentation.runOnMainSync { activity.finish() } }
     }
 
     @Test fun unverifiedForceStopEndsRetryWithoutReopeningOrReportingSuccess() = fixture { service ->

@@ -146,4 +146,34 @@ class AttendancePolicyTest {
         assertFalse(run.hasNewRecord(page + "2026-02-30 17:35:01定位打卡", requestedAt, requestedAt + 3000))
         assertFalse(run.hasNewRecord(page + "2026-10-29 17:35:01定位打卡失败", requestedAt, requestedAt + 3000))
     }
+
+    @Test fun splitRecordMatchesMergedBaselineAndStillRequiresNewLocationWithinWindow() {
+        val requestedAt = time("2026-11-30T17:39:00")
+        val old = requireNotNull(AttendanceAttempt.recordFromRow(listOf("2026-11-30 17:38:59", "定位打卡")))
+        val run = AttendanceAttempt(AttendanceMode.LOCATION, false)
+        run.markClick(page + old)
+        assertFalse(run.hasNewRecord(page + old, requestedAt, requestedAt + 3000))
+        val fresh = requireNotNull(AttendanceAttempt.recordFromRow(listOf("2026-11-30 17:39:01", "定位打卡")))
+        assertTrue(run.hasNewRecord(page + fresh, requestedAt, requestedAt + 3000))
+        for (row in listOf(
+            listOf("2026-11-30 17:39:01", "蓝牙打卡"),
+            listOf("2026-11-30 17:30:01", "定位打卡"),
+            listOf("2026-11-30 17:49:01", "定位打卡"),
+            listOf("2026-02-30 17:39:01", "定位打卡")
+        )) {
+            val record = requireNotNull(AttendanceAttempt.recordFromRow(row))
+            assertFalse(run.hasNewRecord(page + record, requestedAt, requestedAt + 3000))
+        }
+    }
+
+    @Test fun splitRecordRequiresExactlyOneTimestampAndOneKnownMethodInTheSameRow() {
+        for (row in listOf(
+            listOf("2026-11-30 17:39:01"),
+            listOf("定位打卡"),
+            listOf("2026-11-30 17:39:01", "定位打卡失败"),
+            listOf("2026-11-30 17:39:01", "定位打卡", "蓝牙打卡"),
+            listOf("2026-11-30 17:39:01", "2026-11-30 17:40:01", "定位打卡"),
+            listOf("无关文字", "定位打卡")
+        )) assertNull(AttendanceAttempt.recordFromRow(row))
+    }
 }

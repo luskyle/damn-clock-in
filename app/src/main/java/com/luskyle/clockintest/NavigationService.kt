@@ -10,6 +10,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Handler
 import android.os.Bundle
+import android.os.Build
 import android.os.Looper
 import android.os.SystemClock
 import android.os.PowerManager
@@ -31,6 +32,9 @@ class NavigationService : AccessibilityService() {
     private var clickedWorkbench = false
     private var returnedHome = false
     private var activity = ""
+    private var boeWasOpened = false
+    private var returnedToHelperAt: Long? = null
+    private var switchAccessSetupPackage: String? = null
     private var entryClickedAt = 0L
     private var attempt = AttendanceAttempt(AttendanceMode.NAVIGATION, false)
     private var attendanceSlot: ScheduleSlot? = null
@@ -133,6 +137,9 @@ class NavigationService : AccessibilityService() {
         clickedWorkbench = false
         returnedHome = false
         activity = ""
+        boeWasOpened = false
+        returnedToHelperAt = null
+        switchAccessSetupPackage = null
         val duration = if (mode == AttendanceMode.LOCATION && !dryRun) AttendanceRetryPolicy.SESSION_MS else 45_000L
         deadline = minOf(until, System.currentTimeMillis() + duration)
         elapsedDeadline = SystemClock.elapsedRealtime() + duration
@@ -169,10 +176,19 @@ class NavigationService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (!running || event == null) return
-        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
-            event.packageName?.toString() == TestPolicy.targetPackage) {
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            val pkg = event.packageName?.toString().orEmpty()
             val name = event.className?.toString() ?: ""
-            if (name.startsWith("com.meicloud.") || name.startsWith("com.mobile.boe.")) activity = name
+            if (pkg == TestPolicy.targetPackage &&
+                (name.startsWith("com.meicloud.") || name.startsWith("com.mobile.boe."))) {
+                activity = name
+                boeWasOpened = true
+            } else if (isPageTest()) {
+                if (PageTestPolicy.isSwitchAccessSetup(pkg, name)) switchAccessSetupPackage = pkg
+                else if (pkg == switchAccessSetupPackage && name.startsWith("$pkg.")) {
+                    switchAccessSetupPackage = null
+                }
+            }
         }
         if (event.packageName?.toString() != TestPolicy.targetPackage) return
         if (running && loginAttempt != null &&
@@ -182,6 +198,8 @@ class NavigationService : AccessibilityService() {
             stop("BOE 拒绝登录；已停止自动重试，请检查帐号密码或手动处理", terminal = true)
         }
     }
+
+    private fun isPageTest(): Boolean = userInitiated && !loginOnly && attempt.mode == AttendanceMode.NAVIGATION
 
     private fun inspect() {
         if (retryWaiting) return
@@ -202,15 +220,24 @@ class NavigationService : AccessibilityService() {
         val root = rootInActiveWindow ?: return
         if (!root.refresh()) return
         val pkg = root.packageName?.toString() ?: return
+        if (pkg != packageName) returnedToHelperAt = null
         if (pkg != TestPolicy.targetPackage) {
             if (pkg == "com.android.permissioncontroller" || pkg == "com.google.android.permissioncontroller") {
                 stop("遇到系统权限弹窗；请手动处理后重新测试", terminal = true)
+            } else if (isPageTest()) {
+                val confirmedReturn = if (pkg == packageName && boeWasOpened) {
+                    val now = SystemClock.elapsedRealtime()
+                    val first = returnedToHelperAt ?: now.also { returnedToHelperAt = it }
+                    now - first >= 1_000
+                } else false
+                PageTestPolicy.interruption(pkg, packageName, confirmedReturn, switchAccessSetupPackage)
+                    ?.let { stop(it, terminal = true) }
             }
             return
         }
+        boeWasOpened = true
         val nodes = flatten(root)
-        val texts = nodes.filter { it.isVisibleToUser && !it.isEditable && !it.isPassword }
-            .mapNotNull { it.text?.toString() }.toSet()
+        val texts = attendanceTexts(nodes)
         if (attempt.clicked &&
             (attempt.hasNewRecord(texts, submittedWallTime, System.currentTimeMillis()) ||
                 attempt.hasNewSuccess(texts))) {
@@ -427,10 +454,28 @@ class NavigationService : AccessibilityService() {
         } else node.isClickable && node.performAction(action)
     }
 
+    internal fun attendanceTexts(nodes: List<AccessibilityNodeInfo>): Set<String> {
+        val visible = nodes.filter { it.isVisibleToUser && !it.isEditable && !it.isPassword }
+        val texts = visible.mapNotNull { it.text?.toString() }.toMutableSet()
+        for (row in visible) {
+            if (row.packageName?.toString() != TestPolicy.targetPackage ||
+                row.isClickable || !row.text.isNullOrBlank() || row.childCount !in 2..3) continue
+            val children = (0 until row.childCount).mapNotNull(row::getChild)
+            if (children.size != row.childCount || children.any {
+                    it.packageName?.toString() != TestPolicy.targetPackage ||
+                        !it.isVisibleToUser || it.isClickable || it.isEditable || it.isPassword ||
+                        it.childCount != 0
+                }) continue
+            val rowTexts = children.mapNotNull { it.text?.toString()?.takeIf(String::isNotBlank) }
+            AttendanceAttempt.recordFromRow(rowTexts)?.let(texts::add)
+        }
+        return texts
+    }
+
     private fun inspectAttendance(nodes: List<AccessibilityNodeInfo>, texts: Set<String>) {
         val candidates = nodes.filter {
             it.packageName?.toString() == TestPolicy.targetPackage &&
-                it.text?.toString() == attempt.mode.button && it.isVisibleToUser
+                it.text?.toString() == attempt.mode.button && it.isVisibleToUser && it.isClickable
         }
         if (!attempt.ready(TestPolicy.targetPackage, texts, candidates.size)) {
             stop("考勤页面或打卡按钮不唯一、不可识别；请人工处理", terminal = true)
@@ -642,6 +687,7 @@ class NavigationService : AccessibilityService() {
     }
 
     private fun forceStopBoe(completed: (String?) -> Unit) {
+        val manufacturer = Build.MANUFACTURER
         fun finishStop(error: String?) {
             boeStopTask?.let(handler::removeCallbacks)
             boeStopTask = null
@@ -693,15 +739,16 @@ class NavigationService : AccessibilityService() {
                 if (root?.packageName?.toString() == BoeStopPolicy.SETTINGS) {
                     val nodes = flatten(root).filter { it.isVisibleToUser }
                     fun unique(id: String) = nodes.filter { it.viewIdResourceName == id }.singleOrNull()
-                    val button = unique(BoeStopPolicy.STOP_BUTTON)
+                    val button = unique(BoeStopPolicy.stopButtonId(manufacturer))
+                    val appName = unique(BoeStopPolicy.appNameId(manufacturer))
                     val confirm = unique(BoeStopPolicy.CONFIRM)
                     val message = unique("android:id/message")?.text?.toString().orEmpty()
                     val target = when {
                         !requested && BoeStopPolicy.isBoeDetails(BoeStopPolicy.SETTINGS,
-                            unique(BoeStopPolicy.APP_NAME)?.text?.toString().orEmpty()) &&
+                            appName?.text?.toString().orEmpty()) &&
                             button?.text?.toString() == "强行停止" -> button
                         !confirmed && BoeStopPolicy.isConfirmation(BoeStopPolicy.SETTINGS, message,
-                            confirm?.text?.toString().orEmpty(), requested) -> confirm
+                            confirm?.text?.toString().orEmpty(), requested, manufacturer) -> confirm
                         else -> null
                     }
                     if (target != null && target.isEnabled && target.isClickable &&

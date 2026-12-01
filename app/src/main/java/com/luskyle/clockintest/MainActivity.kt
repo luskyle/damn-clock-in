@@ -11,6 +11,7 @@ import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.ColorDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -25,11 +26,17 @@ import android.widget.Button
 import android.widget.CheckBox
 import android.widget.LinearLayout
 import android.widget.NumberPicker
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import androidx.core.content.FileProvider
+import org.json.JSONException
+import java.io.File
+import java.io.IOException
 import java.util.Locale
+import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
     private val ink = Color.rgb(27, 44, 59)
@@ -73,9 +80,12 @@ class MainActivity : Activity() {
         barkPanel = null
         boeLoginPanel?.dismiss()
         boeLoginPanel = null
-        versionPanel?.dismiss()
-        versionPanel = null
         super.onPause()
+    }
+
+    override fun onDestroy() {
+        versionPanel?.dismiss()
+        super.onDestroy()
     }
 
     override fun onUserInteraction() {
@@ -229,15 +239,141 @@ class MainActivity : Activity() {
         scroll?.post { scroll?.scrollTo(0, oldY) }
     }
 
-    private fun showVersion() {
-        @Suppress("DEPRECATION")
-        val info = packageManager.getPackageInfo(packageName, 0)
+    internal fun showVersion(source: UpdateSource = GitHubUpdates) {
+        val info = installedUpdateInfo(this)
         versionPanel?.dismiss()
-        versionPanel = AlertDialog.Builder(this)
-            .setTitle("${getString(R.string.app_name)} · 版本信息")
-            .setMessage("版本：${info.versionName}\n版本代码：${info.longVersionCode}")
-            .setPositiveButton("关闭", null)
-            .show()
+        val worker = Executors.newSingleThreadExecutor()
+        val dialog = AlertDialog.Builder(this).create()
+        versionPanel = dialog
+        dialog.setOnDismissListener {
+            worker.shutdownNow()
+            if (versionPanel === dialog) versionPanel = null
+        }
+        fun updateUi(action: () -> Unit) = runOnUiThread {
+            if (versionPanel === dialog && dialog.isShowing) action()
+        }
+        val status = text("从 GitHub 检查新版本", color = ink, bold = true).apply {
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        val description = text("只在你确认后下载，并由 Android 确认安装。", 13f, muted)
+        val progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            progressTintList = ColorStateList.valueOf(teal)
+            visibility = View.GONE
+        }
+        val action = button("检查更新", primary = true) {}
+        var offer: UpdateAsset? = null
+        var apk: File? = null
+        fun state(title: String, detail: String) {
+            status.text = title
+            description.text = detail
+        }
+        fun <T> work(failure: String, operation: () -> T, succeeded: (T) -> Unit) {
+            action.isEnabled = false
+            action.alpha = 0.55f
+            worker.execute {
+                fun finish(result: () -> Unit) = updateUi {
+                    action.isEnabled = true
+                    action.alpha = 1f
+                    progress.visibility = View.GONE
+                    result()
+                }
+                try {
+                    val result = operation()
+                    finish { succeeded(result) }
+                } catch (error: IOException) {
+                    finish { state(failure, error.localizedMessage ?: "请检查网络或设备存储后重试") }
+                } catch (_: JSONException) {
+                    finish { state(failure, "GitHub 返回的发布信息无法读取，请稍后重试") }
+                } catch (_: SecurityException) {
+                    finish { state(failure, "系统拒绝访问更新包，请检查系统设置后重试") }
+                }
+            }
+        }
+        action.setOnClickListener click@{
+            val asset = offer
+            val downloaded = apk
+            when {
+                asset == null -> {
+                    state("正在检查更新", "正在读取 GitHub 发布列表…")
+                    work("检查失败", { source.check(info.versionName.orEmpty()) }) { found ->
+                        offer = found
+                        if (found == null) state("已是最新版本", "GitHub 暂无更高版本。")
+                        else {
+                            action.text = "下载更新"
+                            state("发现 v${found.version}", "下载后校验安装包，再由你确认升级。")
+                        }
+                    }
+                }
+                downloaded == null -> {
+                    state("正在下载更新", "已下载 0%")
+                    progress.progress = 0
+                    progress.visibility = View.VISIBLE
+                    work("下载或校验失败", {
+                        val file = source.download(asset, File(cacheDir, "updates")) { percent ->
+                            updateUi {
+                                progress.progress = percent
+                                description.text = "已下载 $percent%"
+                            }
+                        }
+                        verifyUpdate(this, file, asset)
+                        file
+                    }) { file ->
+                        apk = file
+                        state("v${asset.version} 已下载", "安装包校验通过，可以覆盖安装。")
+                        action.text = "安装更新"
+                    }
+                }
+                else -> {
+                    if (NavigationService.instance?.hasActiveRequest == true || WakeSession.active()) {
+                        state("暂不能安装", "当前任务仍在运行，请等它结束后再安装。")
+                        return@click
+                    }
+                    try {
+                        if (!packageManager.canRequestPackageInstalls()) {
+                            state("需要安装授权", "在系统设置允许此来源，返回后再点「安装更新」。")
+                            startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                Uri.parse("package:$packageName")))
+                        } else {
+                            val uri = FileProvider.getUriForFile(this, "$packageName.updates", downloaded)
+                            startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri,
+                                "application/vnd.android.package-archive")
+                                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+                            state("请在系统中确认", "选「安装」完成替换；取消后可以重试。")
+                        }
+                    } catch (_: ActivityNotFoundException) {
+                        state("无法打开安装界面", "此设备没有可用的安装器或授权入口。")
+                    } catch (_: SecurityException) {
+                        state("系统拒绝安装", "请检查此应用的安装权限。")
+                    } catch (_: IllegalArgumentException) {
+                        state("无法读取安装包", "请关闭窗口并重新下载。")
+                    }
+                }
+            }
+        }
+        val content = column().apply {
+            background = round(page, 24)
+            setPadding(dp(20), dp(20), dp(20), dp(16))
+            addView(text("永不迟到", 22f, ink, bold = true).apply { isAccessibilityHeading = true })
+            addView(text("版本与更新", 14f, teal, bold = true))
+            space(16)
+            card {
+                addView(text("当前版本", 13f, muted))
+                addView(text("v${info.versionName}", 28f, ink, bold = true))
+                addView(text("版本代码 ${info.longVersionCode}", 13f, muted))
+            }
+            card {
+                addView(status)
+                space(4)
+                addView(description)
+                addView(progress)
+            }
+            addView(action, LinearLayout.LayoutParams(-1, -2))
+            space(8)
+            addView(button("关闭") { dialog.dismiss() }, LinearLayout.LayoutParams(-1, -2))
+        }
+        dialog.setView(ScrollView(this).apply { addView(content) })
+        dialog.show()
+        dialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
     }
 
     private fun confirmEnable(slot: ScheduleSlot) {

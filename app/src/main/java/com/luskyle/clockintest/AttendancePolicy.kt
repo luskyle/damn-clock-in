@@ -78,5 +78,12 @@ class AttendanceAttempt(val mode: AttendanceMode, val dryRun: Boolean, initialCl
     companion object {
         const val MAX_CLICKS = 3
         const val RESULT_WAIT_MS = 10_000L
+        private val recordTime = Regex("""^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$""")
+
+        fun recordFromRow(texts: List<String>): String? {
+            if (texts.size != 2 || !recordTime.matches(texts[0]) ||
+                texts[1] !in setOf("定位打卡", "蓝牙打卡")) return null
+            return texts[0] + texts[1]
+        }
     }
 }
