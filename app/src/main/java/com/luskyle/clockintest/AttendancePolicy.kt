@@ -26,13 +26,18 @@ class AttendanceAttempt(val mode: AttendanceMode, val dryRun: Boolean, initialCl
             packageName == TestPolicy.targetPackage && "考勤打卡" in texts &&
             "打卡记录" in texts && mode.button in texts && candidateCount == 1
 
+    fun awaitingPage(packageName: String, texts: Set<String>, candidateCount: Int): Boolean =
+        mode != AttendanceMode.NAVIGATION && !waitingForResult && clicks < MAX_CLICKS &&
+            packageName == TestPolicy.targetPackage && candidateCount in 0..1 &&
+            !ready(packageName, texts, candidateCount)
+
     fun markClick(texts: Set<String>) {
         check(!dryRun && !waitingForResult && clicks < MAX_CLICKS && mode != AttendanceMode.NAVIGATION) {
             "禁止预检提交、重复点击或仅导航模式提交"
         }
         if (!baselineCaptured) {
             successVisibleBeforeClick = "打卡成功" in texts
-            beforeClick = texts.toSet()
+            beforeClick = texts.map(String::trim).toSet()
             baselineCaptured = true
         }
         clicks++
@@ -61,7 +66,7 @@ class AttendanceAttempt(val mode: AttendanceMode, val dryRun: Boolean, initialCl
     fun hasNewRecord(texts: Set<String>, requestedAt: Long, now: Long): Boolean {
         if (!clicked || now < requestedAt) return false
         val pattern = Regex("""^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})${mode.button}$""")
-        return (texts - beforeClick).any { text ->
+        return (texts.map(String::trim).toSet() - beforeClick).any { text ->
             val match = pattern.matchEntire(text) ?: return@any false
             val time = try {
                 LocalDateTime.parse(match.groupValues[1], DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss")

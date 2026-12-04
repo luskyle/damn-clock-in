@@ -33,7 +33,7 @@ class BoeStopPolicyTest {
     }
 
     @Test fun nonHuaweiManufacturersKeepOriginalControlsAndRejectHuaweiOnlyDialog() {
-        for (manufacturer in listOf("OnePlus", "OPPO", "samsung", "Google", "HONOR", "", "Unknown")) {
+        for (manufacturer in listOf("OnePlus", "OPPO", "samsung", "Google", "", "Unknown")) {
             assertEquals("com.android.settings:id/app_name", BoeStopPolicy.appNameId(manufacturer))
             assertEquals("com.android.settings:id/middle_button", BoeStopPolicy.stopButtonId(manufacturer))
             assertTrue(BoeStopPolicy.isConfirmation(BoeStopPolicy.SETTINGS,
@@ -41,8 +41,24 @@ class BoeStopPolicyTest {
             assertFalse(BoeStopPolicy.isConfirmation(BoeStopPolicy.SETTINGS,
                 BoeStopPolicy.HUAWEI_MESSAGE, "强行停止", true, manufacturer))
         }
+
         assertFalse(BoeStopPolicy.isConfirmation(BoeStopPolicy.SETTINGS,
             BoeStopPolicy.HUAWEI_MESSAGE, "强行停止", true))
+    }
+
+    @Test fun honorUsesVerifiedRightButtonAndExactConfirmation() {
+        for (manufacturer in listOf("HONOR", "Honor", "honor")) {
+            assertEquals("android:id/title", BoeStopPolicy.appNameId(manufacturer))
+            assertEquals("com.android.settings:id/right_button", BoeStopPolicy.stopButtonId(manufacturer))
+            assertTrue(BoeStopPolicy.isConfirmation(BoeStopPolicy.SETTINGS,
+                BoeStopPolicy.HUAWEI_MESSAGE, "强行停止", true, manufacturer))
+            assertFalse(BoeStopPolicy.isConfirmation(BoeStopPolicy.SETTINGS,
+                BoeStopPolicy.HUAWEI_MESSAGE, "强行停止", false, manufacturer))
+            assertFalse(BoeStopPolicy.isConfirmation("another.app",
+                BoeStopPolicy.HUAWEI_MESSAGE, "强行停止", true, manufacturer))
+            assertFalse(BoeStopPolicy.isConfirmation(BoeStopPolicy.SETTINGS,
+                "是否清除该应用的所有数据？", "强行停止", true, manufacturer))
+        }
     }
 
     @Test fun huaweiControlsAreSelectedOnlyForExactManufacturerIgnoringCase() {

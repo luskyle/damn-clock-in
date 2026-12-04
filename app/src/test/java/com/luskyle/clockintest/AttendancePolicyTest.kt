@@ -33,6 +33,24 @@ class AttendancePolicyTest {
         assertFalse(run.hasNewSuccess(page + "打卡成功"))
     }
 
+    @Test fun incompleteReentryWaitsWithoutResettingClicksOrAcceptingAmbiguousButtons() {
+        val run = AttendanceAttempt(AttendanceMode.LOCATION, false)
+        repeat(2) {
+            run.markClick(page)
+            assertTrue(run.prepareRetry())
+        }
+        assertTrue(run.awaitingPage(pkg, setOf("打卡记录", "定位打卡"), 0))
+        assertTrue(run.awaitingPage(pkg, page - "考勤打卡", 1))
+        assertFalse(run.ready(pkg, page, 0))
+        assertEquals(2, run.clicks)
+        assertTrue(run.ready(pkg, page, 1))
+        assertFalse(run.awaitingPage(pkg, page, 1))
+        assertFalse(run.awaitingPage(pkg, page, 2))
+        assertFalse(run.awaitingPage("other.app", page, 0))
+        run.markClick(page)
+        assertFalse(run.awaitingPage(pkg, page, 0))
+    }
+
     @Test fun clickCanOnlyBeClaimedOnce() {
         val run = AttendanceAttempt(AttendanceMode.LOCATION, false)
         run.markClick(page)
@@ -79,6 +97,19 @@ class AttendancePolicyTest {
         assertTrue(run.prepareRetry())
         run.markClick(page)
         assertTrue(run.hasNewSuccess(page + "打卡成功"))
+    }
+
+    @Test fun paddedRecordsMatchWithoutTurningBaselineWhitespaceChangesIntoNewRecords() {
+        val now = time("2026-12-04T07:41:08")
+        val record = "2026-12-04 07:41:08定位打卡"
+        val run = AttendanceAttempt(AttendanceMode.LOCATION, false)
+        run.markClick(page)
+        assertTrue(run.hasNewRecord(page + "$record  ", now, now + 1_000))
+        val existing = AttendanceAttempt(AttendanceMode.LOCATION, false)
+        existing.markClick(page + " $record ")
+        assertFalse(existing.hasNewRecord(page + "$record  ", now, now + 1_000))
+        assertFalse(run.hasNewRecord(page + "2026-12-04 07:40:00定位打卡  ", now, now + 1_000))
+        assertFalse(run.hasNewRecord(page + "2026-12-04 07:41:08蓝牙打卡  ", now, now + 1_000))
     }
 
     @Test fun delayedFirstResultStillMatchesAfterAnotherClick() {

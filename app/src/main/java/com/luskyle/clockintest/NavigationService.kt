@@ -477,6 +477,9 @@ class NavigationService : AccessibilityService() {
             it.packageName?.toString() == TestPolicy.targetPackage &&
                 it.text?.toString() == attempt.mode.button && it.isVisibleToUser && it.isClickable
         }
+        // BOE may expose record labels before restoring the button after re-entry.
+        // Keep the existing session deadline; never click an incomplete page.
+        if (attempt.awaitingPage(TestPolicy.targetPackage, texts, candidates.size)) return
         if (!attempt.ready(TestPolicy.targetPackage, texts, candidates.size)) {
             stop("考勤页面或打卡按钮不唯一、不可识别；请人工处理", terminal = true)
             return

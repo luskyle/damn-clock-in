@@ -8,14 +8,15 @@ object BoeStopPolicy {
     const val MESSAGE = "强行停止某个应用可能会导致其出现异常。"
     const val HUAWEI_MESSAGE = "可能导致异常。是否强行停止该应用？"
 
-    private fun isHuawei(manufacturer: String): Boolean =
-        manufacturer.equals("HUAWEI", ignoreCase = true)
+    private fun usesRightButton(manufacturer: String): Boolean =
+        manufacturer.equals("HUAWEI", ignoreCase = true) ||
+            manufacturer.equals("HONOR", ignoreCase = true)
 
     fun appNameId(manufacturer: String): String =
-        if (isHuawei(manufacturer)) "android:id/title" else APP_NAME
+        if (usesRightButton(manufacturer)) "android:id/title" else APP_NAME
 
     fun stopButtonId(manufacturer: String): String =
-        if (isHuawei(manufacturer)) "com.android.settings:id/right_button" else STOP_BUTTON
+        if (usesRightButton(manufacturer)) "com.android.settings:id/right_button" else STOP_BUTTON
 
     fun isBoeDetails(packageName: String, appName: String): Boolean =
         packageName == SETTINGS && appName == "BOE移动门户"
@@ -25,6 +26,6 @@ object BoeStopPolicy {
         manufacturer: String = ""
     ): Boolean =
         requested && packageName == SETTINGS &&
-            (message == MESSAGE || (isHuawei(manufacturer) && message == HUAWEI_MESSAGE)) &&
+            (message == MESSAGE || (usesRightButton(manufacturer) && message == HUAWEI_MESSAGE)) &&
             button == "强行停止"
 }
