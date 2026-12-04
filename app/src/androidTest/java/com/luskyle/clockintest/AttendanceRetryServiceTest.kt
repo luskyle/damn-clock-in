@@ -128,6 +128,49 @@ class AttendanceRetryServiceTest {
         assertFalse(WakeSession.active())
     }
 
+    @Test fun pageTestStartupRetryKeepsNavigationModeAndCancelsOnTakeover() = fixture { service ->
+        field(service, "automatic").setBoolean(service, false)
+        field(service, "deadline").setLong(service, System.currentTimeMillis() + 45_000)
+        field(service, "elapsedDeadline").setLong(service, SystemClock.elapsedRealtime() + 45_000)
+        val attempt = AttendanceAttempt(AttendanceMode.NAVIGATION, false)
+        field(service, "attempt").set(service, attempt)
+        val retry = NavigationService::class.java.getDeclaredMethod("retryBoeLaunch", String::class.java)
+            .apply { isAccessible = true }
+        repeat(2) { assertEquals(true, retry.invoke(service, "模拟 BOE 启动退出")) }
+        assertEquals(1, field(service, "launchRestarts").getInt(service))
+        assertTrue(field(service, "launchRetryWaiting").getBoolean(service))
+        assertSame(attempt, field(service, "attempt").get(service))
+        assertFalse(attempt.clicked)
+        assertNull(field(service, "attendanceSlot").get(service))
+        val handler = field(service, "handler").get(service) as Handler
+        val pending = field(service, "retryLaunch").get(service) as Runnable
+        assertTrue(handler.hasCallbacks(pending))
+        service.prepareManualOperation()
+        assertFalse(field(service, "running").getBoolean(service))
+        assertFalse(handler.hasCallbacks(pending))
+        pending.run()
+        assertNull(field(service, "boeStopTask").get(service))
+        assertEquals(false, retry.invoke(service, "迟到启动失败回调"))
+    }
+
+    @Test fun startupRetryStopsAtBudgetAndDoesNotMaskOriginalDeadline() = fixture { service ->
+        field(service, "automatic").setBoolean(service, false)
+        field(service, "deadline").setLong(service, System.currentTimeMillis() + 45_000)
+        field(service, "elapsedDeadline").setLong(service, SystemClock.elapsedRealtime() + 45_000)
+        val retry = NavigationService::class.java.getDeclaredMethod("retryBoeLaunch", String::class.java)
+            .apply { isAccessible = true }
+        field(service, "launchRestarts").setInt(service, AttendanceRetryPolicy.MAX_LAUNCH_RESTARTS)
+        assertEquals(false, retry.invoke(service, "模拟启动失败"))
+        field(service, "launchRestarts").setInt(service, 0)
+        assertEquals(true, retry.invoke(service, "模拟启动失败"))
+        field(service, "elapsedDeadline").setLong(service, SystemClock.elapsedRealtime())
+        NavigationService::class.java.getDeclaredMethod("inspect")
+            .apply { isAccessible = true }.invoke(service)
+        assertFalse(field(service, "running").getBoolean(service))
+        assertFalse(field(service, "launchRetryWaiting").getBoolean(service))
+        assertNull(field(service, "boeStopTask").get(service))
+    }
+
     @Test fun automaticAttendanceExhaustsThreeClicksBeforeQueuingForceStop() = fixture { service ->
         val attempt = AttendanceAttempt(AttendanceMode.LOCATION, false)
         field(service, "attempt").set(service, attempt)

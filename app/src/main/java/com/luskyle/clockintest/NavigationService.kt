@@ -33,7 +33,7 @@ class NavigationService : AccessibilityService() {
     private var returnedHome = false
     private var activity = ""
     private var boeWasOpened = false
-    private var returnedToHelperAt: Long? = null
+    private var returnedFromBoeAt: Long? = null
     private var switchAccessSetupPackage: String? = null
     private var entryClickedAt = 0L
     private var attempt = AttendanceAttempt(AttendanceMode.NAVIGATION, false)
@@ -56,6 +56,38 @@ class NavigationService : AccessibilityService() {
     private var flowNumber = 1
     private var executionLock: PowerManager.WakeLock? = null
     private var boeStopTask: Runnable? = null
+    private var launchRestarts = 0
+    private var launchStartedAt = 0L
+    private var launchReady = false
+    private var launchRetryWaiting = false
+    private val retryLaunch = Runnable {
+        if (!running || !launchRetryWaiting || !launchEnvironmentReady()) return@Runnable
+        forceStopBoe { error ->
+            if (!running || !launchRetryWaiting) return@forceStopBoe
+            if (error != null) {
+                stop("启动恢复失败：$error", terminal = true)
+                return@forceStopBoe
+            }
+            if (!launchEnvironmentReady()) return@forceStopBoe
+            val launch = packageManager.getLaunchIntentForPackage(TestPolicy.targetPackage)
+            if (launch == null) {
+                stop("BOE 未安装，无法重新启动", terminal = true)
+                return@forceStopBoe
+            }
+            launchRetryWaiting = false
+            clickedWorkbench = false
+            returnedHome = false
+            resetLaunchTracking()
+            Store(this).log("已确认强停，重新启动 BOE（$launchRestarts/${AttendanceRetryPolicy.MAX_LAUNCH_RESTARTS}）；保留原请求及打卡模式")
+            try {
+                startActivity(launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_USER_ACTION))
+            } catch (_: ActivityNotFoundException) {
+                stop("无法重新打开 BOE", terminal = true)
+            } catch (_: SecurityException) {
+                stop("系统禁止重新打开 BOE", terminal = true)
+            }
+        }
+    }
     private val retryFlow = Runnable {
         if (running && automatic && retryWaiting) {
             if (!retryEnvironmentReady()) return@Runnable
@@ -122,6 +154,8 @@ class NavigationService : AccessibilityService() {
         running = true
         automatic = slot != null && !dryRun && !userInitiated && !loginOnly
         retryWaiting = false
+        launchRetryWaiting = false
+        launchRestarts = 0
         flowNumber = 1
         retryDeadline = if (automatic) until else 0L
         retryElapsedDeadline = if (automatic)
@@ -137,9 +171,7 @@ class NavigationService : AccessibilityService() {
         clickedWorkbench = false
         returnedHome = false
         activity = ""
-        boeWasOpened = false
-        returnedToHelperAt = null
-        switchAccessSetupPackage = null
+        resetLaunchTracking()
         val duration = if (mode == AttendanceMode.LOCATION && !dryRun) AttendanceRetryPolicy.SESSION_MS else 45_000L
         deadline = minOf(until, System.currentTimeMillis() + duration)
         elapsedDeadline = SystemClock.elapsedRealtime() + duration
@@ -165,7 +197,7 @@ class NavigationService : AccessibilityService() {
         }
         try {
             if (!loginOnly || rootInActiveWindow?.packageName?.toString() != TestPolicy.targetPackage)
-                startActivity(launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                startActivity(launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_USER_ACTION))
             handler.postDelayed(tick, 1000)
         } catch (error: ActivityNotFoundException) {
             stop("无法启动 BOE：${error.message}")
@@ -183,7 +215,7 @@ class NavigationService : AccessibilityService() {
                 (name.startsWith("com.meicloud.") || name.startsWith("com.mobile.boe."))) {
                 activity = name
                 boeWasOpened = true
-            } else if (isPageTest()) {
+            } else {
                 if (PageTestPolicy.isSwitchAccessSetup(pkg, name)) switchAccessSetupPackage = pkg
                 else if (pkg == switchAccessSetupPackage && name.startsWith("$pkg.")) {
                     switchAccessSetupPackage = null
@@ -201,8 +233,55 @@ class NavigationService : AccessibilityService() {
 
     private fun isPageTest(): Boolean = userInitiated && !loginOnly && attempt.mode == AttendanceMode.NAVIGATION
 
+    private fun resetLaunchTracking() {
+        activity = ""
+        boeWasOpened = false
+        returnedFromBoeAt = null
+        switchAccessSetupPackage = null
+        launchReady = false
+        launchStartedAt = SystemClock.elapsedRealtime()
+    }
+
+    private fun launchEnvironmentReady(): Boolean {
+        if (getSystemService(KeyguardManager::class.java).isKeyguardLocked ||
+            System.currentTimeMillis() >= deadline || SystemClock.elapsedRealtime() >= elapsedDeadline ||
+            (automatic && (System.currentTimeMillis() >= retryDeadline ||
+                SystemClock.elapsedRealtime() >= retryElapsedDeadline))) {
+            stop("启动恢复期间锁屏或已到截止时间，已停止；请手动检查", terminal = true)
+            return false
+        }
+        return true
+    }
+
+    private fun retryBoeLaunch(reason: String): Boolean {
+        if (!running) return false
+        if (launchRetryWaiting) return true
+        if (!AttendanceRetryPolicy.mayRestartLaunch(launchRestarts, attempt.clicked, loginStarted, clickedEntry))
+            return false
+        if (!launchEnvironmentReady()) return true
+        launchRestarts++
+        launchRetryWaiting = true
+        Store(this).log("$reason；准备第 $launchRestarts/${AttendanceRetryPolicy.MAX_LAUNCH_RESTARTS} 次强停并重新启动 BOE，未点击打卡")
+        Notice.show(this, "BOE 启动失败，正在强停并重启（$launchRestarts/${AttendanceRetryPolicy.MAX_LAUNCH_RESTARTS}）", true)
+        handler.postDelayed(retryLaunch, AttendanceRetryPolicy.LAUNCH_RETRY_DELAY_MS)
+        return true
+    }
+
+    private fun retryTimedOutLaunch(): Boolean {
+        if (launchReady ||
+            SystemClock.elapsedRealtime() - launchStartedAt < AttendanceRetryPolicy.LAUNCH_TIMEOUT_MS) return false
+        if (!retryBoeLaunch("BOE 启动后尚未出现可识别的登录或工作台页面")) {
+            stop("BOE 启动恢复次数已用尽或已进入后续流程；请手动检查")
+        }
+        return true
+    }
+
     private fun inspect() {
         if (retryWaiting) return
+        if (launchRetryWaiting) {
+            launchEnvironmentReady()
+            return
+        }
         if (automatic && (System.currentTimeMillis() >= retryDeadline ||
                 SystemClock.elapsedRealtime() >= retryElapsedDeadline)) {
             stop("自动打卡重试已到截止时间；请在 BOE 核验并手动操作", terminal = true)
@@ -217,27 +296,54 @@ class NavigationService : AccessibilityService() {
             stop("执行期间锁屏，已停止；请解锁后手动测试", terminal = true)
             return
         }
-        val root = rootInActiveWindow ?: return
+        val root = rootInActiveWindow ?: run {
+            retryTimedOutLaunch()
+            return
+        }
         if (!root.refresh()) return
         val pkg = root.packageName?.toString() ?: return
-        if (pkg != packageName) returnedToHelperAt = null
         if (pkg != TestPolicy.targetPackage) {
             if (pkg == "com.android.permissioncontroller" || pkg == "com.google.android.permissioncontroller") {
                 stop("遇到系统权限弹窗；请手动处理后重新测试", terminal = true)
-            } else if (isPageTest()) {
-                val confirmedReturn = if (pkg == packageName && boeWasOpened) {
+            } else {
+                if (pkg == switchAccessSetupPackage) {
+                    stop("系统「开关控制」设置指南遮挡了 BOE；请退出指南后重试", terminal = true)
+                    return
+                }
+                val appName = if (launchRestarts > 0 && pkg == BoeStopPolicy.SETTINGS)
+                    boeDetailsAppName(
+                        flatten(root).filter { it.isVisibleToUser }, Build.MANUFACTURER
+                    )?.text?.toString().orEmpty() else ""
+                val returnedToCaller = AttendanceRetryPolicy.isLaunchCaller(
+                    pkg, packageName, launchRestarts, appName)
+                if (!returnedToCaller) returnedFromBoeAt = null
+                val confirmedReturn = if (returnedToCaller && boeWasOpened) {
                     val now = SystemClock.elapsedRealtime()
-                    val first = returnedToHelperAt ?: now.also { returnedToHelperAt = it }
+                    val first = returnedFromBoeAt ?: now.also { returnedFromBoeAt = it }
                     now - first >= 1_000
                 } else false
-                PageTestPolicy.interruption(pkg, packageName, confirmedReturn, switchAccessSetupPackage)
-                    ?.let { stop(it, terminal = true) }
+                if (confirmedReturn && retryBoeLaunch("BOE 启动后退出并返回调用页面")) return
+                if (confirmedReturn && !attempt.clicked && !loginStarted && !clickedEntry) {
+                    stop("BOE 连续启动失败，已尝试重启 $launchRestarts 次；请手动检查")
+                } else if (isPageTest()) {
+                    PageTestPolicy.interruption(pkg, packageName, confirmedReturn, switchAccessSetupPackage)
+                        ?.let { stop(it, terminal = true) }
+                }
+                if (running && returnedToCaller) retryTimedOutLaunch()
             }
             return
         }
+        returnedFromBoeAt = null
         boeWasOpened = true
         val nodes = flatten(root)
         val texts = attendanceTexts(nodes)
+        if (loginControl(nodes, BoeLoginPolicy.HOME) != null ||
+            BoeLoginPolicy.needsLogin(texts, nodes.filter { it.isVisibleToUser }
+                .mapNotNull { it.viewIdResourceName }.toSet(), activity) ||
+            texts.any { it in setOf("蓝牙打卡", "定位打卡", "打卡记录") }) {
+            launchReady = true
+        }
+        if (retryTimedOutLaunch()) return
         if (attempt.clicked &&
             (attempt.hasNewRecord(texts, submittedWallTime, System.currentTimeMillis()) ||
                 attempt.hasNewSuccess(texts))) {
@@ -562,7 +668,8 @@ class NavigationService : AccessibilityService() {
     }
 
     fun prepareManualOperation() {
-        if (running && automatic) cancelCurrent("用户接管，已停止本次自动重试；保留定时计划和待核验结果")
+        if (running && (automatic || launchRetryWaiting))
+            cancelCurrent("用户接管，已停止本次自动重试；保留定时计划和待核验结果")
         else if (WakeSession.active()) WakeSession.fail(this, "用户接管，取消本次唤醒任务，保留计划")
     }
 
@@ -603,6 +710,8 @@ class NavigationService : AccessibilityService() {
     private fun restartAutomaticFlow() {
         if (!automatic || !running || !retryEnvironmentReady()) return
         retryWaiting = false
+        launchRestarts = 0
+        resetLaunchTracking()
         flowNumber++
         attempt.restartFlow()
         try {
@@ -630,7 +739,7 @@ class NavigationService : AccessibilityService() {
         Notice.show(this, "自动打卡第 $flowNumber 轮；在助手中主动操作可手动接管", true)
         Store(this).log("已强行停止后重新进入 BOE 打卡流程，第 $flowNumber 轮；保留原请求核验起点")
         try {
-            startActivity(launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            startActivity(launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_USER_ACTION))
         } catch (_: ActivityNotFoundException) {
             stop("无法重新打开 BOE", terminal = true)
         } catch (_: SecurityException) {
@@ -664,6 +773,8 @@ class NavigationService : AccessibilityService() {
         running = false
         automatic = false
         retryWaiting = false
+        launchRetryWaiting = false
+        handler.removeCallbacks(retryLaunch)
         handler.removeCallbacks(retryFlow)
         boeStopTask?.let(handler::removeCallbacks)
         boeStopTask = null
@@ -689,6 +800,20 @@ class NavigationService : AccessibilityService() {
         }
     }
 
+    private fun boeDetailsAppName(
+        nodes: List<AccessibilityNodeInfo>, manufacturer: String
+    ): AccessibilityNodeInfo? {
+        val scope = if (manufacturer.equals("HONOR", ignoreCase = true)) {
+            // Honor reuses android:id/title for every settings row.
+            val snippet = nodes.filter { it.viewIdResourceName == "com.android.settings:id/app_snippet" }
+                .singleOrNull() ?: return null
+            flatten(snippet).filter {
+                it.isVisibleToUser && it.packageName?.toString() == BoeStopPolicy.SETTINGS
+            }
+        } else nodes
+        return scope.filter { it.viewIdResourceName == BoeStopPolicy.appNameId(manufacturer) }.singleOrNull()
+    }
+
     private fun forceStopBoe(completed: (String?) -> Unit) {
         val manufacturer = Build.MANUFACTURER
         fun finishStop(error: String?) {
@@ -696,8 +821,10 @@ class NavigationService : AccessibilityService() {
             boeStopTask = null
             completed(error)
         }
+        // Programmatic recovery must not trigger MainActivity's user-leaving takeover callback.
         val settingsIntent = Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-            Uri.parse("package:${TestPolicy.targetPackage}")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            Uri.parse("package:${TestPolicy.targetPackage}")).addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_USER_ACTION)
         if (settingsIntent.resolveActivity(packageManager)?.packageName != BoeStopPolicy.SETTINGS) {
             finishStop("本机应用详情不受支持，无法强行停止 BOE，请手动处理")
             return
@@ -717,6 +844,7 @@ class NavigationService : AccessibilityService() {
         val stopBoe = object : Runnable {
             override fun run() {
                 if (boeStopTask !== this) return
+                if (running && launchRetryWaiting && !launchEnvironmentReady()) return
                 if (running && automatic && !retryEnvironmentReady()) return
                 val stopped = try {
                     @Suppress("DEPRECATION")
@@ -743,7 +871,7 @@ class NavigationService : AccessibilityService() {
                     val nodes = flatten(root).filter { it.isVisibleToUser }
                     fun unique(id: String) = nodes.filter { it.viewIdResourceName == id }.singleOrNull()
                     val button = unique(BoeStopPolicy.stopButtonId(manufacturer))
-                    val appName = unique(BoeStopPolicy.appNameId(manufacturer))
+                    val appName = boeDetailsAppName(nodes, manufacturer)
                     val confirm = unique(BoeStopPolicy.CONFIRM)
                     val message = unique("android:id/message")?.text?.toString().orEmpty()
                     val target = when {
@@ -838,6 +966,7 @@ class NavigationService : AccessibilityService() {
         if (running) stop("导航服务已关闭，测试已停止", terminal = true)
         boeStopTask?.let(handler::removeCallbacks)
         boeStopTask = null
+        handler.removeCallbacks(retryLaunch)
         finishingSuccess = false
         instance = null
         super.onDestroy()

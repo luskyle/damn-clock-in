@@ -4,6 +4,25 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class AttendanceRetryPolicyTest {
+    @Test fun startupRecoveryIsBoundedAndNeverReplaysLoginOrAttendance() {
+        repeat(3) { restarts ->
+            assertTrue(AttendanceRetryPolicy.mayRestartLaunch(restarts, false, false, false))
+        }
+        assertFalse(AttendanceRetryPolicy.mayRestartLaunch(3, false, false, false))
+        assertFalse(AttendanceRetryPolicy.mayRestartLaunch(0, true, false, false))
+        assertFalse(AttendanceRetryPolicy.mayRestartLaunch(0, false, true, false))
+        assertFalse(AttendanceRetryPolicy.mayRestartLaunch(0, false, false, true))
+    }
+
+    @Test fun crashesAfterRestartCanReturnToOwnSettingsButNotUnrelatedSettings() {
+        val helper = "com.luskyle.clockintest"
+        assertTrue(AttendanceRetryPolicy.isLaunchCaller(helper, helper, 0, ""))
+        assertFalse(AttendanceRetryPolicy.isLaunchCaller(BoeStopPolicy.SETTINGS, helper, 0, "BOE移动门户"))
+        assertTrue(AttendanceRetryPolicy.isLaunchCaller(BoeStopPolicy.SETTINGS, helper, 1, "BOE移动门户"))
+        assertFalse(AttendanceRetryPolicy.isLaunchCaller(BoeStopPolicy.SETTINGS, helper, 1, "其他应用"))
+        assertFalse(AttendanceRetryPolicy.isLaunchCaller("another.app", helper, 1, "BOE移动门户"))
+    }
+
     @Test fun loginRequiresAttendanceOrExplicitUserOperationNotPassiveNavigation() {
         assertFalse(AttendanceRetryPolicy.mayLogin(false, false))
         assertTrue(AttendanceRetryPolicy.mayLogin(true, false))
