@@ -20,6 +20,8 @@ import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
 import android.view.Gravity
+import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.widget.Button
@@ -88,9 +90,17 @@ class MainActivity : Activity() {
         super.onDestroy()
     }
 
-    override fun onUserInteraction() {
-        super.onUserInteraction()
-        NavigationService.instance?.prepareManualOperation()
+    // onUserInteraction also fires for programmatic activity transitions.
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN)
+            NavigationService.instance?.prepareManualOperation()
+        return super.dispatchTouchEvent(event)
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_DOWN && event.keyCode != KeyEvent.KEYCODE_WAKEUP)
+            NavigationService.instance?.prepareManualOperation()
+        return super.dispatchKeyEvent(event)
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()

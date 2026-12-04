@@ -145,6 +145,9 @@ class AttendanceRetryServiceTest {
         val handler = field(service, "handler").get(service) as Handler
         val pending = field(service, "retryLaunch").get(service) as Runnable
         assertTrue(handler.hasCallbacks(pending))
+        MainActivity().onUserInteraction()
+        assertTrue(field(service, "running").getBoolean(service))
+        assertTrue(handler.hasCallbacks(pending))
         service.prepareManualOperation()
         assertFalse(field(service, "running").getBoolean(service))
         assertFalse(handler.hasCallbacks(pending))
@@ -153,19 +156,37 @@ class AttendanceRetryServiceTest {
         assertEquals(false, retry.invoke(service, "迟到启动失败回调"))
     }
 
-    @Test fun startupRetryStopsAtBudgetAndDoesNotMaskOriginalDeadline() = fixture { service ->
+    @Test fun startupRetriesPastThreeRenewExpiredPageSessionWithoutSubmitting() = fixture { service ->
         field(service, "automatic").setBoolean(service, false)
-        field(service, "deadline").setLong(service, System.currentTimeMillis() + 45_000)
-        field(service, "elapsedDeadline").setLong(service, SystemClock.elapsedRealtime() + 45_000)
+        field(service, "deadline").setLong(service, System.currentTimeMillis() - 1)
+        field(service, "elapsedDeadline").setLong(service, SystemClock.elapsedRealtime() - 1)
+        field(service, "launchRestarts").setInt(service, 3)
         val retry = NavigationService::class.java.getDeclaredMethod("retryBoeLaunch", String::class.java)
             .apply { isAccessible = true }
-        field(service, "launchRestarts").setInt(service, AttendanceRetryPolicy.MAX_LAUNCH_RESTARTS)
-        assertEquals(false, retry.invoke(service, "模拟启动失败"))
-        field(service, "launchRestarts").setInt(service, 0)
         assertEquals(true, retry.invoke(service, "模拟启动失败"))
-        field(service, "elapsedDeadline").setLong(service, SystemClock.elapsedRealtime())
-        NavigationService::class.java.getDeclaredMethod("inspect")
-            .apply { isAccessible = true }.invoke(service)
+        assertEquals(4, field(service, "launchRestarts").getInt(service))
+        assertTrue(field(service, "deadline").getLong(service) > System.currentTimeMillis() + 40_000)
+        assertTrue(field(service, "elapsedDeadline").getLong(service) > SystemClock.elapsedRealtime() + 40_000)
+        assertEquals(AttendanceMode.NAVIGATION, (field(service, "attempt").get(service) as AttendanceAttempt).mode)
+        assertNull(field(service, "attendanceSlot").get(service))
+        field(service, "launchRetryWaiting").setBoolean(service, false)
+        service.prepareManualOperation()
+        assertFalse(field(service, "running").getBoolean(service))
+    }
+
+    @Test fun startupRetryCannotExtendAutomaticTotalDeadline() = fixture { service ->
+        val total = System.currentTimeMillis() + 10_000
+        val elapsedTotal = SystemClock.elapsedRealtime() + 10_000
+        field(service, "retryDeadline").setLong(service, total)
+        field(service, "retryElapsedDeadline").setLong(service, elapsedTotal)
+        field(service, "launchRestarts").setInt(service, 10)
+        val retry = NavigationService::class.java.getDeclaredMethod("retryBoeLaunch", String::class.java)
+            .apply { isAccessible = true }
+        assertEquals(true, retry.invoke(service, "模拟第十一次启动失败"))
+        assertEquals(total, field(service, "deadline").getLong(service))
+        assertEquals(elapsedTotal, field(service, "elapsedDeadline").getLong(service))
+        field(service, "retryElapsedDeadline").setLong(service, SystemClock.elapsedRealtime())
+        (field(service, "retryLaunch").get(service) as Runnable).run()
         assertFalse(field(service, "running").getBoolean(service))
         assertFalse(field(service, "launchRetryWaiting").getBoolean(service))
         assertNull(field(service, "boeStopTask").get(service))

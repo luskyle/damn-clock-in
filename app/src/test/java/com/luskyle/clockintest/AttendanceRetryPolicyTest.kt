@@ -4,14 +4,11 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class AttendanceRetryPolicyTest {
-    @Test fun startupRecoveryIsBoundedAndNeverReplaysLoginOrAttendance() {
-        repeat(3) { restarts ->
-            assertTrue(AttendanceRetryPolicy.mayRestartLaunch(restarts, false, false, false))
-        }
-        assertFalse(AttendanceRetryPolicy.mayRestartLaunch(3, false, false, false))
-        assertFalse(AttendanceRetryPolicy.mayRestartLaunch(0, true, false, false))
-        assertFalse(AttendanceRetryPolicy.mayRestartLaunch(0, false, true, false))
-        assertFalse(AttendanceRetryPolicy.mayRestartLaunch(0, false, false, true))
+    @Test fun startupRecoveryNeverReplaysLoginOrAttendance() {
+        assertTrue(AttendanceRetryPolicy.mayRestartLaunch(false, false, false))
+        assertFalse(AttendanceRetryPolicy.mayRestartLaunch(true, false, false))
+        assertFalse(AttendanceRetryPolicy.mayRestartLaunch(false, true, false))
+        assertFalse(AttendanceRetryPolicy.mayRestartLaunch(false, false, true))
     }
 
     @Test fun crashesAfterRestartCanReturnToOwnSettingsButNotUnrelatedSettings() {

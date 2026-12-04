@@ -78,7 +78,8 @@ class NavigationService : AccessibilityService() {
             clickedWorkbench = false
             returnedHome = false
             resetLaunchTracking()
-            Store(this).log("已确认强停，重新启动 BOE（$launchRestarts/${AttendanceRetryPolicy.MAX_LAUNCH_RESTARTS}）；保留原请求及打卡模式")
+            resetSessionDeadline()
+            Store(this).log("已确认强停，第 $launchRestarts 次重新启动 BOE；保留原请求及打卡模式")
             try {
                 startActivity(launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_USER_ACTION))
             } catch (_: ActivityNotFoundException) {
@@ -172,9 +173,7 @@ class NavigationService : AccessibilityService() {
         returnedHome = false
         activity = ""
         resetLaunchTracking()
-        val duration = if (mode == AttendanceMode.LOCATION && !dryRun) AttendanceRetryPolicy.SESSION_MS else 45_000L
-        deadline = minOf(until, System.currentTimeMillis() + duration)
-        elapsedDeadline = SystemClock.elapsedRealtime() + duration
+        resetSessionDeadline(until)
         val purpose = when {
             loginOnly -> "BOE 重新登录测试（不提交打卡）"
             dryRun -> "${mode.label}预检（不点击打卡）"
@@ -242,12 +241,19 @@ class NavigationService : AccessibilityService() {
         launchStartedAt = SystemClock.elapsedRealtime()
     }
 
+    private fun resetSessionDeadline(until: Long = if (automatic) retryDeadline else Long.MAX_VALUE) {
+        val duration = if (attempt.mode == AttendanceMode.LOCATION && !attempt.dryRun)
+            AttendanceRetryPolicy.SESSION_MS else 45_000L
+        deadline = minOf(until, System.currentTimeMillis() + duration)
+        elapsedDeadline = minOf(if (automatic) retryElapsedDeadline else Long.MAX_VALUE,
+            SystemClock.elapsedRealtime() + duration)
+    }
+
     private fun launchEnvironmentReady(): Boolean {
         if (getSystemService(KeyguardManager::class.java).isKeyguardLocked ||
-            System.currentTimeMillis() >= deadline || SystemClock.elapsedRealtime() >= elapsedDeadline ||
             (automatic && (System.currentTimeMillis() >= retryDeadline ||
                 SystemClock.elapsedRealtime() >= retryElapsedDeadline))) {
-            stop("启动恢复期间锁屏或已到截止时间，已停止；请手动检查", terminal = true)
+            stop("启动恢复期间锁屏或已到自动任务总截止时间，已停止；请手动检查", terminal = true)
             return false
         }
         return true
@@ -256,13 +262,14 @@ class NavigationService : AccessibilityService() {
     private fun retryBoeLaunch(reason: String): Boolean {
         if (!running) return false
         if (launchRetryWaiting) return true
-        if (!AttendanceRetryPolicy.mayRestartLaunch(launchRestarts, attempt.clicked, loginStarted, clickedEntry))
+        if (!AttendanceRetryPolicy.mayRestartLaunch(attempt.clicked, loginStarted, clickedEntry))
             return false
         if (!launchEnvironmentReady()) return true
         launchRestarts++
         launchRetryWaiting = true
-        Store(this).log("$reason；准备第 $launchRestarts/${AttendanceRetryPolicy.MAX_LAUNCH_RESTARTS} 次强停并重新启动 BOE，未点击打卡")
-        Notice.show(this, "BOE 启动失败，正在强停并重启（$launchRestarts/${AttendanceRetryPolicy.MAX_LAUNCH_RESTARTS}）", true)
+        resetSessionDeadline()
+        Store(this).log("$reason；准备第 $launchRestarts 次强停并重新启动 BOE，未点击打卡")
+        Notice.show(this, "BOE 启动失败，正在第 $launchRestarts 次强停并重启；在助手中操作可停止", true)
         handler.postDelayed(retryLaunch, AttendanceRetryPolicy.LAUNCH_RETRY_DELAY_MS)
         return true
     }
@@ -271,7 +278,7 @@ class NavigationService : AccessibilityService() {
         if (launchReady ||
             SystemClock.elapsedRealtime() - launchStartedAt < AttendanceRetryPolicy.LAUNCH_TIMEOUT_MS) return false
         if (!retryBoeLaunch("BOE 启动后尚未出现可识别的登录或工作台页面")) {
-            stop("BOE 启动恢复次数已用尽或已进入后续流程；请手动检查")
+            stop("BOE 已进入登录或考勤流程，不再按启动失败重放；请手动检查")
         }
         return true
     }
@@ -323,9 +330,7 @@ class NavigationService : AccessibilityService() {
                     now - first >= 1_000
                 } else false
                 if (confirmedReturn && retryBoeLaunch("BOE 启动后退出并返回调用页面")) return
-                if (confirmedReturn && !attempt.clicked && !loginStarted && !clickedEntry) {
-                    stop("BOE 连续启动失败，已尝试重启 $launchRestarts 次；请手动检查")
-                } else if (isPageTest()) {
+                if (isPageTest()) {
                     PageTestPolicy.interruption(pkg, packageName, confirmedReturn, switchAccessSetupPackage)
                         ?.let { stop(it, terminal = true) }
                 }
@@ -407,7 +412,8 @@ class NavigationService : AccessibilityService() {
         }
         if (tabs.size == 1 && !clickedWorkbench) {
             clickedWorkbench = true
-            if (!clickNavigation(tabs.single())) stop("工作台无法点击；已停止")
+            if (!clickNavigation(tabs.single()) && !retryBoeLaunch("BOE 启动后工作台暂不可点击"))
+                stop("工作台无法点击；已停止")
             return
         }
         if (activity.startsWith("com.meicloud.appbrand.AppBrandUI") && !returnedHome) {
@@ -668,7 +674,7 @@ class NavigationService : AccessibilityService() {
     }
 
     fun prepareManualOperation() {
-        if (running && (automatic || launchRetryWaiting))
+        if (running && (automatic || launchRestarts > 0))
             cancelCurrent("用户接管，已停止本次自动重试；保留定时计划和待核验结果")
         else if (WakeSession.active()) WakeSession.fail(this, "用户接管，取消本次唤醒任务，保留计划")
     }
@@ -729,8 +735,7 @@ class NavigationService : AccessibilityService() {
         waitingForReentry = false
         reentered = false
         activity = ""
-        deadline = minOf(retryDeadline, System.currentTimeMillis() + AttendanceRetryPolicy.SESSION_MS)
-        elapsedDeadline = minOf(retryElapsedDeadline, SystemClock.elapsedRealtime() + AttendanceRetryPolicy.SESSION_MS)
+        resetSessionDeadline()
         val launch = packageManager.getLaunchIntentForPackage(TestPolicy.targetPackage)
         if (launch == null) {
             stop("BOE 未安装，停止自动重试", terminal = true)
